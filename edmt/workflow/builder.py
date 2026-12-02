@@ -37,8 +37,8 @@ def gdf_to_ee_geometry(
     if gdf.crs is None:
         raise ValueError("GeoDataFrame must have a CRS")
 
-    gdf = gdf.to_crs(epsg=4326)
-    geom = gdf.geometry.union_all()
+    geoms = gdf.to_crs(epsg=4326)
+    geom = geoms.union_all() if hasattr(geoms, "union_all") else geoms.unary_union
 
     geojson = shapely.geometry.mapping(geom)
     return ee.Geometry(geojson)
