@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import rasterio
-from rasterio.transform import from_origin
+from affine import Affine
 from shapely.geometry import LineString, Point, Polygon, box
 
 import edmt.mapping.edmtmapping as em
@@ -58,7 +58,7 @@ def raster(tmp_path):
     arr = np.arange(100, dtype="float32").reshape(10, 10)
     with rasterio.open(
         path, "w", driver="GTiff", height=10, width=10, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_origin(35, 2, 0.2, 0.2), nodata=-1,
+        crs="EPSG:4326", transform=Affine(0.2, 0, 35, 0, -0.2, 2), nodata=-1,
     ) as dst:
         dst.write(arr, 1)
     return str(path)
