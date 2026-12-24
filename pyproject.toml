@@ -60,9 +60,23 @@ dependencies = [
     "tqdm>=4.66",
     "matplotlib>=3.9",
     "qrcode>=8.0",
+    "numpy>=1.26",
+    "shapely>=2.0",
+    "pyproj>=3.6",
+    "rasterio>=1.3",
+    "folium>=0.17",
+    "contextily>=1.6",
+    "matplotlib-scalebar>=0.8",
+    "svgpath2mpl>=1.0",
 ]
 
 [project.optional-dependencies]
+
+# only needed for the notebook controls (Map.add_*_widgets)
+notebook = [
+    "ipywidgets>=8",
+    "ipython",
+]
 
 dev = [
     "pytest>=8",
@@ -79,6 +93,8 @@ docs = [
 ]
 
 all = [
+    "ipywidgets>=8",
+    "ipython",
     "pytest>=8",
     "pytest-cov",
     "flake8",
