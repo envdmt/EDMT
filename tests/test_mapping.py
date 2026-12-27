@@ -220,3 +220,39 @@ def test_svg_marker_is_upright_and_centred():
     tip = v[np.argmax(v[:, 1])]            # the apex of the triangle must point up
     assert tip[0] == pytest.approx(0)
     assert v.min(axis=0) + v.max(axis=0) == pytest.approx([0, 0])
+
+
+@pytest.fixture
+def many_counties():
+    return gpd.GeoDataFrame(
+        {"name": [f"County {i}" for i in range(47)]},
+        geometry=[box(i % 7, i // 7, i % 7 + 1, i // 7 + 1) for i in range(47)],
+        crs="EPSG:4326",
+    )
+
+
+def test_many_categories_all_get_different_colours(many_counties, caplog):
+    m = Map(many_counties).add_polygons(column="name", fill_color="tab20")
+    layer = m.layers[0]
+    colors = m._resolve_colors(layer, m._layer_data(layer))
+    assert len(set(colors["categories"].values())) == 47
+    assert "47 categories" in caplog.text
+
+
+def test_enough_palette_colours_do_not_warn(polygons, caplog):
+    m = Map(polygons).add_polygons(column="kind", fill_color="tab20")
+    layer = m.layers[0]
+    m._resolve_colors(layer, m._layer_data(layer))
+    assert "palette has only" not in caplog.text
+
+
+def test_long_legend_sits_outside_the_map(many_counties):
+    fig, ax = Map(many_counties).add_polygons(column="name", line_color="white").add_legend().render()
+    legend = ax.get_legend()
+    assert len(legend.get_texts()) == 47
+    assert legend.get_bbox_to_anchor().x0 > ax.get_position().x1 * fig.bbox.width * 0.9  # right of the axes
+
+
+def test_short_legend_stays_inside(polygons):
+    fig, ax = Map(polygons).add_polygons(column="kind", fill_color={"x": "red", "y": "green"}).add_legend().render()
+    assert ax.get_legend().get_bbox_to_anchor().width <= fig.bbox.width  # default anchoring inside the axes

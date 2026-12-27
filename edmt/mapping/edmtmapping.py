@@ -16,6 +16,7 @@ Typical use::
 import ast
 import html
 import logging
+import math
 import os
 import re
 from base64 import b64encode
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 RASTER_SUFFIXES = {".tif", ".tiff", ".vrt", ".img", ".jp2"}
+MANY_CATEGORIES = 12     # above this, a categorical legend moves outside the map
 MAX_RASTER_PIXELS = 2000  # longest side drawn; larger rasters are averaged down
 
 POINT_TYPES = ["Point", "MultiPoint"]
@@ -86,6 +88,17 @@ def _is_cmap_name(value) -> bool:
 def _plain_text(markup: str) -> str:
     """Strip HTML tags/entities (tile attributions are written for Leaflet)."""
     return html.unescape(re.sub(r"<[^>]+>", "", markup or ""))
+
+
+def _spread_colors(n: int) -> list:
+    """n clearly different colours, ordered so that neighbouring categories look different.
+
+    Used when there are more categories than a qualitative palette has colours.
+    """
+    base = colormaps['turbo']
+    colors = [base(0.05 + 0.9 * i / max(n - 1, 1)) for i in range(n)]
+    stride = next((k for k in range(max(int(n * 0.618), 1), 0, -1) if math.gcd(k, n) == 1), 1)
+    return [colors[(i * stride) % n] for i in range(n)]
 
 
 def _as_hex_list(value, n: int) -> list:
@@ -420,9 +433,14 @@ class Map:
                     mapping = {c: to_hex(face_spec.get(c, '#999999')) for c in cats}
                 else:
                     cmap = colormaps[face_spec] if _is_cmap_name(face_spec) else colormaps['tab20']
-                    if cmap.N <= 24:  # qualitative palette
-                        colors = [cmap(i % cmap.N) for i in range(len(cats))]
-                    else:             # continuous palette: spread the categories along it
+                    if cmap.N <= 24 and len(cats) > cmap.N:
+                        logger.warning("%d categories but the '%s' palette has only %d colours; using spread "
+                                       "colours so no two categories share one. Consider grouping the "
+                                       "categories or passing a {value: colour} dict.", len(cats), cmap.name, cmap.N)
+                        colors = _spread_colors(len(cats))
+                    elif cmap.N <= 24:  # qualitative palette, enough colours
+                        colors = [cmap(i) for i in range(len(cats))]
+                    else:               # continuous palette: spread the categories along it
                         colors = [cmap(i / max(len(cats) - 1, 1)) for i in range(len(cats))]
                     mapping = {c: to_hex(col) for c, col in zip(cats, colors)}
                 face = [mapping[v] for v in series]
@@ -617,7 +635,13 @@ class Map:
             if item.get('categories'):
                 handles = [Patch(facecolor=c, edgecolor='black', label=str(v)) for v, c in item['categories'].items()]
                 column = next((l['column'] for l in self.layers if l['column']), None)
-                ax.legend(handles=handles, title=cfg['title'] or column, loc=loc)
+                title = cfg['title'] or column
+                if len(handles) > MANY_CATEGORIES:
+                    # a long legend would cover the map: put it beside the map, in columns
+                    ax.legend(handles=handles, title=title, loc='center left', bbox_to_anchor=(1.02, 0.5),
+                              ncol=math.ceil(len(handles) / 22), fontsize=7, title_fontsize=9, frameon=False)
+                else:
+                    ax.legend(handles=handles, title=title, loc=loc)
                 return
             if item.get('cmap') is not None:
                 column = next((l['column'] for l in self.layers if l['column']), None)
