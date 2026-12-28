@@ -17,9 +17,12 @@ import ast
 import html
 import logging
 import math
+import numbers
 import os
 import re
+import warnings
 from base64 import b64encode
+from importlib import metadata
 from pathlib import Path
 from typing import Optional, Union
 from xml.etree.ElementTree import fromstring
@@ -33,6 +36,7 @@ import pandas as pd
 import pyproj
 import rasterio
 import requests
+import xyzservices
 from matplotlib import colormaps
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize, is_color_like, to_hex
@@ -45,6 +49,60 @@ from rasterio.warp import transform_bounds
 # A library must not configure the user's logging; they decide what to see.
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+try:
+    _VERSION = metadata.version("edmt")
+except metadata.PackageNotFoundError:   # running from a source tree that is not installed
+    _VERSION = "dev"
+
+# Tile servers (OpenStreetMap in particular) block anonymous clients; they ask apps to say who they are.
+USER_AGENT = f"EDMT/{_VERSION} (+https://github.com/envdmt/EDMT)"
+
+# Basemaps that used to be offered, and what to use instead
+_RETIRED_BASEMAPS = {
+    'CartoDB_Positron': "CARTO now requires an API key for its tiles. Use 'Esri_LightGray' for a similar "
+                        "light, neutral look.",
+    'Stamen_Terrain': "Stamen tiles now need an API key. Use 'OpenTopoMap' or 'Esri_Topo' instead.",
+}
+
+# Two far-apart land areas at zoom 8: any real basemap draws them differently
+_PROBE_PLACES = ((36.82, -1.29), (2.35, 48.85))   # Nairobi, Paris
+_PLACEHOLDER_CACHE: dict = {}
+
+
+def _basemap_status(template: str, timeout: float = 15) -> str:
+    """'ok', or why a tile URL template is not usable. Servers that refuse an app often still answer
+    HTTP 200 with a picture saying so, so the same picture coming back for two places gives them away."""
+    import mercantile
+    try:
+        replies = []
+        for lon, lat in _PROBE_PLACES:
+            t = mercantile.tile(lon, lat, 8)
+            r = requests.get(template.format(z=t.z, x=t.x, y=t.y),
+                             headers={'User-Agent': USER_AGENT}, timeout=timeout)
+            replies.append((r.status_code, r.headers.get('content-type', ''), r.content))
+    except Exception as e:
+        return f"unreachable ({type(e).__name__})"
+    for code, kind, _ in replies:
+        if code != 200:
+            return f"HTTP {code}"
+        if not kind.startswith('image'):
+            return f"not an image ({kind or 'unknown type'})"
+    if replies[0][2] == replies[1][2]:
+        return "placeholder tiles (blocked, or an API key is required)"
+    return "ok"
+
+
+def _returns_placeholder_tiles(template: str) -> bool:
+    """True when the server answers with the same 'blocked' / 'API key required' picture for every tile.
+    Checked once per URL per session; if the check itself cannot run, assume the basemap is fine."""
+    if template not in _PLACEHOLDER_CACHE:
+        status = _basemap_status(template, timeout=10)
+        if status.startswith("unreachable"):
+            return False
+        _PLACEHOLDER_CACHE[template] = status
+    return _PLACEHOLDER_CACHE[template].startswith("placeholder")
+
 
 RASTER_SUFFIXES = {".tif", ".tiff", ".vrt", ".img", ".jp2"}
 MANY_CATEGORIES = 12     # above this, a categorical legend moves outside the map
@@ -99,6 +157,26 @@ def _spread_colors(n: int) -> list:
     colors = [base(0.05 + 0.9 * i / max(n - 1, 1)) for i in range(n)]
     stride = next((k for k in range(max(int(n * 0.618), 1), 0, -1) if math.gcd(k, n) == 1), 1)
     return [colors[(i * stride) % n] for i in range(n)]
+
+
+def _validate_xy(xy):
+    """None, or an (x, y) pair of numbers -> a tuple of floats."""
+    if xy is None:
+        return None
+    if (not isinstance(xy, (tuple, list)) or len(xy) != 2
+            or not all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in xy)):
+        raise ValueError("xy must be two numbers (x, y), e.g. (0.9, 0.85)")
+    return (float(xy[0]), float(xy[1]))
+
+
+def _nearest_spot(xy, allow_center: bool = True) -> str:
+    """The named position closest to an (x, y) fraction, for renderers that cannot place exactly."""
+    x, y = xy
+    if allow_center:
+        horizontal = 'left' if x < 1 / 3 else 'right' if x > 2 / 3 else 'center'
+    else:
+        horizontal = 'left' if x < 0.5 else 'right'
+    return f"{'top' if y >= 0.5 else 'bottom'}-{horizontal}"
 
 
 def _as_hex_list(value, n: int) -> list:
@@ -163,25 +241,60 @@ class Map:
     DEFAULT_COMPASS_SVG_PATH = None  # kept for backwards compatibility
 
     # Tile URLs use only {x}/{y}/{z}: that is what both contextily and Leaflet accept.
+    # `max_zoom` stops contextily asking a server for zoom levels it does not have.
+    # Run Map.check_basemaps() to test them from your machine.
     PREDEFINED_BASEMAPS = {
         'World_Imagery': {
             'tiles': 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
             'attr': 'Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, '
-                    'Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community'
+                    'Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community',
+            'max_zoom': 18,
         },
-        'OpenStreetMap': {
-            'tiles': 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-            'attr': '&copy; OpenStreetMap contributors'
+        'Esri_LightGray': {
+            'tiles': 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+            'attr': 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ',
+            'max_zoom': 16,
         },
-        'CartoDB_Positron': {
-            'tiles': 'https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-            'attr': '&copy; <a href="https://carto.com/attributions">CartoDB</a>, &copy; OpenStreetMap contributors'
+        'Esri_Streets': {
+            'tiles': 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+            'attr': 'Tiles &copy; Esri &mdash; Source: Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, '
+                    'Esri Japan, METI, Esri China (Hong Kong), Esri (Thailand), TomTom',
+            'max_zoom': 18,
+        },
+        'Esri_Topo': {
+            'tiles': 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+            'attr': 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, TomTom, Intermap, iPC, USGS, FAO, NPS, '
+                    'NRCAN, GeoBase, Kadaster NL, Ordnance Survey, Esri Japan, METI, Esri China (Hong Kong), '
+                    'and the GIS User Community',
+            'max_zoom': 18,
         },
         'OpenTopoMap': {
             'tiles': 'https://tile.opentopomap.org/{z}/{x}/{y}.png',
-            'attr': 'Map data: &copy; OpenStreetMap contributors, SRTM | Style: &copy; OpenTopoMap (CC-BY-SA)'
+            'attr': 'Map data: &copy; OpenStreetMap contributors, SRTM | Style: &copy; OpenTopoMap (CC-BY-SA)',
+            'max_zoom': 17,
+        },
+        # OpenStreetMap's volunteer servers refuse apps that do not follow their tile usage policy
+        # (https://operations.osmfoundation.org/policies/tiles/). Fine for light use; check_basemaps()
+        # tells you whether they accept EDMT from your machine.
+        'OpenStreetMap': {
+            'tiles': 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            'attr': '&copy; OpenStreetMap contributors',
+            'max_zoom': 19,
         },
     }
+
+    @classmethod
+    def check_basemaps(cls, timeout: float = 15) -> dict:
+        """Test every predefined basemap from this machine and print the result.
+
+        Returns ``{name: status}``; ``'ok'`` means the server sent real, different tiles for two places.
+        Needs internet.
+        """
+        results = {name: _basemap_status(spec['tiles'], timeout) for name, spec in cls.PREDEFINED_BASEMAPS.items()}
+        width = max(len(n) for n in results)
+        for name, status in results.items():
+            print(f"{name:<{width}}  {'ok ' if status == 'ok' else 'FAIL'}  {status}")
+        return results
 
     def __init__(self, data: Union[gpd.GeoDataFrame, str, Path], mode: str = 'static',
                  width: int = 800, height: int = 600):
@@ -208,7 +321,7 @@ class Map:
         self.width = width
         self.height = height
         self.layers = []
-        self.components = {'scale_bar': None, 'compass': None, 'legend': None}
+        self.components = {'scale_bar': None, 'compass': None, 'legend': None, 'grid_guide': None}
         self.basemap = None
         self.title = None
         self.widgets = {}
@@ -326,11 +439,14 @@ class Map:
 
     def add_basemap(self, basemap: str = 'OpenStreetMap', custom_tiles: Optional[str] = None,
                     attr: Optional[str] = None) -> 'Map':
-        """Use a predefined basemap, or ``custom_tiles`` (a URL with {z}/{x}/{y})."""
+        """Use a predefined basemap (see ``Map.PREDEFINED_BASEMAPS``; ``Map.check_basemaps()`` tests them),
+        or ``custom_tiles`` (a URL with {z}/{x}/{y})."""
         if custom_tiles:
             self.basemap = {'tiles': custom_tiles, 'attr': attr or "Custom"}
         elif basemap in self.PREDEFINED_BASEMAPS:
             self.basemap = self.PREDEFINED_BASEMAPS[basemap]
+        elif basemap in _RETIRED_BASEMAPS:
+            raise ValueError(f"Basemap '{basemap}' is no longer available. {_RETIRED_BASEMAPS[basemap]}")
         else:
             raise ValueError(f"Basemap must be one of {list(self.PREDEFINED_BASEMAPS)} or give custom_tiles")
         return self
@@ -339,18 +455,25 @@ class Map:
         self.title = title
         return self
 
-    def add_scale_bar(self, position: str = 'bottom-left', units: str = 'km', scale: float = 1.0) -> 'Map':
+    def add_scale_bar(self, position: str = 'bottom-left', units: str = 'km', scale: float = 1.0,
+                      xy: Optional[tuple] = None) -> 'Map':
         """Add a scale bar. ``units``: 'km', 'm' or 'mi'. Distances are measured on the ground
-        (geodesic for lat/lon data). Static mode only; interactive maps get Leaflet's scale control."""
+        (geodesic for lat/lon data). Static mode only; interactive maps get Leaflet's scale control.
+
+        ``xy`` places the bar's centre exactly, as ``(x, y)`` fractions of the map frame
+        ((0, 0) bottom-left, (1, 1) top-right; outside 0 to 1 is beside the map) and overrides ``position``.
+        """
+        xy = _validate_xy(xy)
         if position not in _MPL_LOC:
             raise ValueError(f"position must be one of {list(_MPL_LOC)}")
         if units not in ('km', 'm', 'mi'):
             raise ValueError("units must be 'km', 'm' or 'mi'")
-        self.components['scale_bar'] = {'position': position, 'units': units, 'scale': scale}
+        self.components['scale_bar'] = {'position': position, 'units': units, 'scale': scale, 'xy': xy}
         return self
 
     def add_compass(self, position: str = 'top-right', size: int = 50,
-                    custom_svg: Optional[str] = None, svg_url: Optional[str] = None) -> 'Map':
+                    custom_svg: Optional[str] = None, svg_url: Optional[str] = None,
+                    xy: Optional[tuple] = None) -> 'Map':
         """Add a north arrow.
 
         Args:
@@ -359,7 +482,12 @@ class Map:
             size: Approximate size.
             custom_svg: SVG markup or path to an .svg file (its <path> elements are drawn).
             svg_url: URL of an SVG.
+            xy: Exact place for the arrow's centre as ``(x, y)`` fractions of the map frame:
+                (0, 0) is the bottom-left corner and (1, 1) the top-right. Overrides ``position``.
+                Values outside 0 to 1 put the arrow beside the map, e.g. ``xy=(1.08, 0.9)``.
+                Exact on static maps; interactive maps use the nearest of the six named spots.
         """
+        xy = _validate_xy(xy)
         if position not in COMPASS_POSITIONS:
             logger.warning("Invalid position '%s'. Using 'top-right'.", position)
             position = 'top-right'
@@ -388,19 +516,61 @@ class Map:
                 logger.error("Invalid SVG content: %s. Using the default north arrow.", e)
                 svg, custom = None, False
 
-        self.components['compass'] = {'position': position, 'size': size,
+        self.components['compass'] = {'position': position, 'size': size, 'xy': xy,
                                       'svg': svg or self.FALLBACK_COMPASS_SVG, 'custom': custom}
         return self
 
     def add_legend(self, title: Optional[str] = None, position: str = 'bottom-right',
-                   labels: Optional[dict] = None) -> 'Map':
+                   labels: Optional[dict] = None, xy: Optional[tuple] = None) -> 'Map':
         """Add a legend: categories or a colour bar are built from the data;
-        ``labels`` ({label: colour}) overrides that."""
+        ``labels`` ({label: colour}) overrides that.
+
+        ``xy`` places the legend's centre exactly, as ``(x, y)`` fractions of the map frame
+        ((0, 0) bottom-left, (1, 1) top-right; outside 0 to 1 is beside the map) and overrides ``position``.
+        Exact on static maps; interactive maps use the nearest corner.
+        """
+        xy = _validate_xy(xy)
         if position not in LEGEND_POSITIONS:
             logger.warning("Invalid legend position '%s'. Using 'bottom-right'.", position)
             position = 'bottom-right'
-        self.components['legend'] = {'title': title, 'position': position, 'labels': labels or {}}
+        self.components['legend'] = {'title': title, 'position': position, 'labels': labels or {}, 'xy': xy}
         return self
+
+    def show_grid_guide(self, step: float = 0.1, show: bool = True) -> 'Map':
+        """Overlay a red ruler on static maps to help choose ``xy`` values.
+
+        The grid covers the map frame: (0, 0) is its bottom-left corner and (1, 1) its top-right.
+        Read the numbers off the picture and pass them as ``xy=(x, y)`` to :meth:`add_compass`,
+        :meth:`add_scale_bar` or :meth:`add_legend`. Remove the call from your final map.
+        """
+        if not show:
+            self.components['grid_guide'] = None
+            return self
+        if not isinstance(step, numbers.Real) or isinstance(step, bool) or not 0 < step <= 0.5:
+            raise ValueError("step must be a number above 0 and at most 0.5, e.g. 0.1")
+        self.components['grid_guide'] = {'step': float(step)}
+        return self
+
+    def lonlat_to_xy(self, lon: float, lat: float, crs: str = 'EPSG:4326') -> tuple:
+        """The ``xy`` fractions of a real-world place, for the map as it is now.
+
+        ``map.lonlat_to_xy(41, -3.5)`` -> ``(0.84, 0.15)``: use that as ``xy=(0.84, 0.15)``.
+        Pass ``crs`` if you give coordinates in another CRS. Valid for the current layers and
+        projection; call it again after changing either. Static mode only.
+        """
+        saved, self.basemap = self.basemap, None      # no network needed just to measure
+        try:
+            fig, ax = self._render_static()
+        finally:
+            self.basemap = saved
+        try:
+            x, y = lon, lat
+            if pyproj.CRS.from_user_input(crs) != pyproj.CRS.from_user_input(self.crs):
+                x, y = pyproj.Transformer.from_crs(crs, self.crs, always_xy=True).transform(lon, lat)
+            fx, fy = ax.transAxes.inverted().transform(ax.transData.transform((x, y)))
+            return (float(fx), float(fy))
+        finally:
+            plt.close(fig)
 
     # ---------------------------------------------------------------- colours
     def _layer_data(self, layer: dict) -> gpd.GeoDataFrame:
@@ -581,12 +751,26 @@ class Map:
             self._add_static_compass(ax)
         if self.components['legend']:
             self._add_static_legend(fig, ax, resolved)
+        if self.components['grid_guide']:
+            self._draw_grid_guide(ax, self.components['grid_guide']['step'])
         return fig, ax
 
     def _add_static_basemap(self, ax) -> None:
+        spec = self.basemap
+        if _returns_placeholder_tiles(spec['tiles']):
+            logger.error("This basemap's server is returning placeholder tiles (it is blocking the request, "
+                         "or needs an API key), so the basemap is left out. Run Map.check_basemaps() to see "
+                         "which basemaps work from here.")
+            return
+        provider = xyzservices.TileProvider(
+            name='EDMT basemap', url=spec['tiles'], attribution=_plain_text(spec['attr']),
+            **({'max_zoom': spec['max_zoom']} if 'max_zoom' in spec else {}))
         try:
-            ctx.add_basemap(ax, source=self.basemap['tiles'], crs=self.crs,
-                            attribution=_plain_text(self.basemap['attr']))
+            with warnings.catch_warnings():
+                # contextily warns when it lowers the zoom to the provider's maximum; that is intended
+                warnings.filterwarnings('ignore', message='.*zoom level.*')
+                ctx.add_basemap(ax, source=provider, crs=self.crs, attribution=_plain_text(spec['attr']),
+                                headers={'User-Agent': USER_AGENT})
         except Exception as e:  # offline, blocked tile server, ...: still give the user a map
             logger.error("Could not add basemap (%s). Drawing the map without it.", e)
 
@@ -596,17 +780,27 @@ class Map:
         # 'horizontal-only': the bar measures along x, which is correct even where the
         # axes aspect is not 1 (lat/lon maps are drawn at 1/cos(latitude)).
         common = dict(location=_MPL_LOC[cfg['position']], rotation='horizontal-only')
-        if cfg['units'] == 'km':
-            bar = ScaleBar(metres / 1000.0, units='km', **common)
-        elif cfg['units'] == 'mi':
-            bar = ScaleBar(metres / 1609.344, units='mi', dimension='imperial-length', **common)
-        else:
-            bar = ScaleBar(metres, units='m', **common)
+        exact = dict(location='center', bbox_to_anchor=cfg['xy'], bbox_transform=ax.transAxes) \
+            if cfg['xy'] is not None else {}
+
+        def make(**more):
+            if cfg['units'] == 'km':
+                return ScaleBar(metres / 1000.0, units='km', **more)
+            if cfg['units'] == 'mi':
+                return ScaleBar(metres / 1609.344, units='mi', dimension='imperial-length', **more)
+            return ScaleBar(metres, units='m', **more)
+
+        try:
+            bar = make(**{**common, **exact})
+        except TypeError:   # an old matplotlib-scalebar without bbox_to_anchor
+            logger.warning("This matplotlib-scalebar cannot place the bar at xy; upgrade it "
+                           "(pip install -U matplotlib-scalebar). Using position '%s'.", cfg['position'])
+            bar = make(**common)
         ax.add_artist(bar)
 
     def _add_static_compass(self, ax) -> None:
         cfg = self.components['compass']
-        x, y = _AXES_XY[cfg['position']]
+        x, y = cfg['xy'] if cfg['xy'] is not None else _AXES_XY[cfg['position']]
         size = cfg['size']
         kw = dict(transform=ax.transAxes, linewidths=0.8, zorder=10, clip_on=False)
 
@@ -626,35 +820,66 @@ class Map:
 
     def _add_static_legend(self, fig, ax, resolved: list) -> None:
         cfg = self.components['legend']
-        loc = _MPL_LOC[cfg['position']]
+        column = next((l['column'] for l in self.layers if l['column']), None)
+        title = cfg['title'] or column
+
+        def box_kwargs(many: bool = False) -> dict:
+            if cfg['xy'] is not None:
+                return dict(loc='center', bbox_to_anchor=cfg['xy'], bbox_transform=ax.transAxes)
+            if many:   # a long legend would cover the map: put it beside the map
+                return dict(loc='center left', bbox_to_anchor=(1.02, 0.5))
+            return dict(loc=_MPL_LOC[cfg['position']])
+
         if cfg['labels']:
             handles = [Patch(facecolor=c, edgecolor='black', label=l) for l, c in cfg['labels'].items()]
-            ax.legend(handles=handles, title=cfg['title'], loc=loc)
+            ax.legend(handles=handles, title=cfg['title'], **box_kwargs())
             return
         for item in resolved:
             if item.get('categories'):
                 handles = [Patch(facecolor=c, edgecolor='black', label=str(v)) for v, c in item['categories'].items()]
-                column = next((l['column'] for l in self.layers if l['column']), None)
-                title = cfg['title'] or column
                 if len(handles) > MANY_CATEGORIES:
-                    # a long legend would cover the map: put it beside the map, in columns
-                    ax.legend(handles=handles, title=title, loc='center left', bbox_to_anchor=(1.02, 0.5),
-                              ncol=math.ceil(len(handles) / 22), fontsize=7, title_fontsize=9, frameon=False)
+                    ax.legend(handles=handles, title=title, ncol=math.ceil(len(handles) / 22), fontsize=7,
+                              title_fontsize=9, frameon=False, **box_kwargs(many=True))
                 else:
-                    ax.legend(handles=handles, title=title, loc=loc)
+                    ax.legend(handles=handles, title=title, **box_kwargs())
                 return
             if item.get('cmap') is not None:
-                column = next((l['column'] for l in self.layers if l['column']), None)
-                fig.colorbar(ScalarMappable(norm=item['norm'], cmap=item['cmap']), ax=ax, shrink=0.7,
-                             label=cfg['title'] or column or '')
+                mappable = ScalarMappable(norm=item['norm'], cmap=item['cmap'])
+                if cfg['xy'] is not None:      # a colour bar of our own, centred on xy
+                    x, y = cfg['xy']
+                    cax = ax.inset_axes([x - 0.015, y - 0.2, 0.03, 0.4], transform=ax.transAxes)
+                    fig.colorbar(mappable, cax=cax, label=title or '')
+                else:
+                    fig.colorbar(mappable, ax=ax, shrink=0.7, label=title or '')
                 return
         logger.warning("Legend requested but no layer is coloured by a column; pass labels= to describe it.")
+
+    def _draw_grid_guide(self, ax, step: float) -> None:
+        """A red ruler over the map frame, to read xy values from."""
+        label_box = dict(facecolor='white', edgecolor='none', pad=1, alpha=0.8)
+        n = int(round(1 / step))
+        for i in range(n + 1):
+            v = i / n
+            labelled = i % 2 == 0
+            line = dict(transform=ax.transAxes, color='crimson', lw=0.8 if labelled else 0.4,
+                        alpha=0.9 if labelled else 0.5, zorder=20, clip_on=False)
+            ax.plot([v, v], [0, 1], **line)
+            ax.plot([0, 1], [v, v], **line)
+            if labelled:   # labels sit just inside the frame, clear of the axis numbers
+                text = dict(transform=ax.transAxes, color='crimson', fontsize=8, bbox=label_box, zorder=21)
+                ax.text(v, 0.012, f"{v:.1f}", ha='center', va='bottom', **text)
+                ax.text(0.012, v, f"{v:.1f}", ha='left', va='center', **text)
 
     # ------------------------------------------------------------ interactive
     def _render_interactive(self) -> folium.Map:
         basemap = self.basemap or self.PREDEFINED_BASEMAPS['OpenStreetMap']
         m = folium.Map(tiles=basemap['tiles'], attr=basemap['attr'], width=self.width, height=self.height,
                        control_scale=bool(self.components['scale_bar']))
+        if self.components['scale_bar'] and self.components['scale_bar']['xy'] is not None:
+            logger.warning("Interactive maps draw Leaflet's scale control in the bottom-left; "
+                           "the scale bar's xy is ignored.")
+        if self.components['grid_guide']:
+            logger.warning("show_grid_guide only works on static maps; ignored.")
 
         if self.raster_path is not None:
             with rasterio.open(self.raster_path) as src:
@@ -694,9 +919,14 @@ class Map:
                 f'<h3 align="center" style="font-size:16px"><b>{html.escape(self.title)}</b></h3>'))
         if self.components['compass']:
             cfg = self.components['compass']
+            position = cfg['position']
+            if cfg['xy'] is not None:
+                position = _nearest_spot(cfg['xy'])
+                logger.warning("Interactive maps place the north arrow at one of six named spots; "
+                               "using '%s' for xy=%s.", position, cfg['xy'])
             svg64 = b64encode(cfg['svg'].encode()).decode()
             m.get_root().html.add_child(folium.Element(
-                f'<div style="position: absolute; z-index: 9999; {_CSS_POS[cfg["position"]]}">'
+                f'<div style="position: absolute; z-index: 9999; {_CSS_POS[position]}">'
                 f'<img src="data:image/svg+xml;base64,{svg64}" width="{cfg["size"]}" height="{cfg["size"]}"></div>'))
         if self.components['legend']:
             self._add_interactive_legend(m, resolved)
@@ -738,6 +968,11 @@ class Map:
         cfg = self.components['legend']
         column = next((l['column'] for l in self.layers if l['column']), None)
         title = cfg['title'] or column or ''
+        position = cfg['position']
+        if cfg['xy'] is not None:
+            position = _nearest_spot(cfg['xy'], allow_center=False)
+            logger.warning("Interactive maps place the legend in a corner; using '%s' for xy=%s.",
+                           position, cfg['xy'])
         items = cfg['labels']
         if not items:
             for item in resolved:
@@ -758,7 +993,7 @@ class Map:
             f'border:1px solid #333;margin-right:6px"></span>{html.escape(str(label))}</div>'
             for label, c in items.items())
         m.get_root().html.add_child(folium.Element(
-            f'<div style="position: absolute; z-index: 9999; {_CSS_POS[cfg["position"]]} background: white; '
+            f'<div style="position: absolute; z-index: 9999; {_CSS_POS[position]} background: white; '
             f'padding: 6px 10px; border: 1px solid #555; font-size: 12px;">'
             f'<b>{html.escape(title)}</b>{rows}</div>'))
 
@@ -774,22 +1009,27 @@ class Map:
         size_widget = widgets.IntSlider(value=50, min=20, max=100, step=5, description='Compass Size:')
         svg_widget = widgets.Textarea(value='', description='Custom SVG:', layout={'width': '400px', 'height': '100px'})
         url_widget = widgets.Text(value='', description='SVG URL:', layout={'width': '400px'})
+        exact_widget = widgets.Checkbox(value=False, description='Use exact x / y')
+        x_widget = widgets.FloatSlider(value=0.9, min=-0.2, max=1.2, step=0.01, description='x:')
+        y_widget = widgets.FloatSlider(value=0.85, min=-0.2, max=1.2, step=0.01, description='y:')
         self.widgets['compass'] = {'position': position_widget, 'size': size_widget,
-                                   'svg': svg_widget, 'url': url_widget}
+                                   'svg': svg_widget, 'url': url_widget,
+                                   'exact': exact_widget, 'x': x_widget, 'y': y_widget}
 
         out = widgets.Output()
 
-        def update_compass(position, size, custom_svg, svg_url):
+        def update_compass(position, size, custom_svg, svg_url, exact, x, y):
             with out:
                 clear_output(wait=True)
                 self.components['compass'] = None
                 self.add_compass(position=position, size=size, custom_svg=custom_svg or None,
-                                 svg_url=svg_url or None)
+                                 svg_url=svg_url or None, xy=(x, y) if exact else None)
                 self.plot()
 
         widgets.interactive_output(update_compass, {'position': position_widget, 'size': size_widget,
-                                                    'custom_svg': svg_widget, 'svg_url': url_widget})
-        display(position_widget, size_widget, svg_widget, url_widget, out)
+                                                    'custom_svg': svg_widget, 'svg_url': url_widget,
+                                                    'exact': exact_widget, 'x': x_widget, 'y': y_widget})
+        display(position_widget, exact_widget, x_widget, y_widget, size_widget, svg_widget, url_widget, out)
 
     def add_polygon_widgets(self) -> None:
         """Show widgets that control the polygon layer (column, colours, alpha, line width, popup)."""
