@@ -25,7 +25,7 @@ from base64 import b64encode
 from importlib import metadata
 from pathlib import Path
 from typing import Optional, Union
-from xml.etree.ElementTree import fromstring
+from xml.etree.ElementTree import ParseError, fromstring
 
 import contextily as ctx
 import folium
@@ -39,12 +39,16 @@ import requests
 import xyzservices
 from matplotlib import colormaps
 from matplotlib.cm import ScalarMappable
+from matplotlib.lines import Line2D
 from matplotlib.colors import Normalize, is_color_like, to_hex
 from matplotlib.patches import Patch
 from matplotlib.path import Path as MplPath
+from matplotlib.transforms import Affine2D
 from matplotlib_scalebar.scalebar import ScaleBar
 from rasterio.enums import Resampling
 from rasterio.warp import transform_bounds
+from shapely.geometry import Polygon
+from shapely.geometry.polygon import orient
 
 # A library must not configure the user's logging; they decide what to see.
 logger = logging.getLogger(__name__)
@@ -105,6 +109,7 @@ def _returns_placeholder_tiles(template: str) -> bool:
 
 
 RASTER_SUFFIXES = {".tif", ".tiff", ".vrt", ".img", ".jp2"}
+DEFAULT_POINT_SIZE = 10    # points; used for categories a size dict does not mention
 MANY_CATEGORIES = 12     # above this, a categorical legend moves outside the map
 MAX_RASTER_PIXELS = 2000  # longest side drawn; larger rasters are averaged down
 
@@ -186,28 +191,277 @@ def _as_hex_list(value, n: int) -> list:
     return [to_hex(value)] * n
 
 
-def _read_svg(svg: str) -> str:
+def _read_svg(svg) -> str:
     """SVG markup, or the path to an .svg file, -> markup."""
-    if isinstance(svg, (str, Path)) and os.path.isfile(svg):
+    if isinstance(svg, Path) or (isinstance(svg, str) and '<' not in svg):   # it is meant to be a file path
+        if not os.path.isfile(svg):
+            raise FileNotFoundError(f"SVG file not found: {svg}")
         return Path(svg).read_text(encoding="utf-8")
     return str(svg)
 
 
-def _svg_marker(svg: str) -> MplPath:
-    """Turn the <path> elements of an SVG into one matplotlib marker path."""
+# SVG elements that are never drawn directly (definitions, clipping, metadata...)
+_SVG_NOT_DRAWN = {'defs', 'clipPath', 'mask', 'symbol', 'pattern', 'marker', 'metadata', 'title', 'desc',
+                  'style', 'script', 'linearGradient', 'radialGradient', 'filter', 'use', 'text', 'image'}
+_NUMBER = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+
+def _svg_number(value, default: float = 0.0) -> float:
+    """'10', '10.5px', ' 3 ' -> float. (Percentages and other units are not interpreted.)"""
+    match = _NUMBER.match(str(value).strip()) if value is not None else None
+    return float(match.group()) if match else default
+
+
+def _svg_transform(text: Optional[str]) -> Affine2D:
+    """An SVG transform list ('translate(5 5) rotate(90)') -> one matrix."""
+    steps = []
+    for name, args in re.findall(r'(\w+)\s*\(([^)]*)\)', text or ''):
+        v = [float(x) for x in _NUMBER.findall(args)]
+        if name == 'matrix' and len(v) == 6:
+            steps.append(Affine2D.from_values(*v))
+        elif name == 'translate' and v:
+            steps.append(Affine2D().translate(v[0], v[1] if len(v) > 1 else 0.0))
+        elif name == 'scale' and v:
+            steps.append(Affine2D().scale(v[0], v[1] if len(v) > 1 else v[0]))
+        elif name == 'rotate' and v:
+            steps.append(Affine2D().rotate_deg_around(*(v[1:3] if len(v) >= 3 else (0, 0)), v[0]))
+        elif name == 'skewX' and v:
+            steps.append(Affine2D.from_values(1, 0, np.tan(np.radians(v[0])), 1, 0, 0))
+        elif name == 'skewY' and v:
+            steps.append(Affine2D.from_values(1, np.tan(np.radians(v[0])), 0, 1, 0, 0))
+    total = Affine2D()
+    for step in reversed(steps):     # SVG applies the last item in the list first; `a + b` means a, then b
+        total = total + step
+    return total
+
+
+def _svg_css_rules(root) -> dict:
+    """Simple CSS from <style> blocks (``.cls-1{fill:none}``, ``path,circle{...}``), as {selector: {prop: value}}.
+    Illustrator and many icon packs colour their shapes this way instead of with attributes."""
+    rules: dict = {}
+    for el in root.iter():
+        if el.tag.split('}')[-1] != 'style' or not el.text:
+            continue
+        text = re.sub(r'/\*.*?\*/', '', el.text, flags=re.S)
+        for selectors, body in re.findall(r'([^{}]+)\{([^}]*)\}', text):
+            decls = {k.strip(): v.strip() for k, v in (d.split(':', 1) for d in body.split(';') if ':' in d)}
+            for selector in selectors.split(','):
+                rules.setdefault(selector.strip(), {}).update(decls)
+    return rules
+
+
+def _svg_style(el, rules: Optional[dict] = None) -> dict:
+    """An element's presentation properties: attributes, then CSS rules for its tag and classes,
+    then the inline style='' (later ones win)."""
+    out = {k: v for k, v in el.attrib.items() if k != 'style'}
+    rules = rules or {}
+    out.update(rules.get(el.tag.split('}')[-1], {}))
+    for cls in el.attrib.get('class', '').split():
+        out.update(rules.get('.' + cls, {}))
+    for part in el.attrib.get('style', '').split(';'):
+        if ':' in part:
+            key, val = part.split(':', 1)
+            out[key.strip()] = val.strip()
+    return out
+
+
+def _is_white(fill: str) -> bool:
+    return fill.replace(' ', '') in ('white', '#fff', '#ffffff', 'rgb(255,255,255)')
+
+
+def _svg_shape_paths(tag: str, a: dict) -> list:
+    """The outline(s) of a basic SVG shape, as matplotlib paths in the shape's own coordinates."""
     from svgpath2mpl import parse_path
 
-    root = fromstring(_read_svg(svg))
-    ds = [el.attrib["d"] for el in root.iter() if el.tag.split("}")[-1] == "path" and "d" in el.attrib]
-    if not ds:
-        raise ValueError("SVG has no <path> elements to draw")
-    path = MplPath.make_compound_path(*[parse_path(d) for d in ds])
+    if tag == 'path':
+        return [parse_path(a['d'])] if a.get('d') else []
+    if tag == 'circle':
+        r = _svg_number(a.get('r'))
+        return [MplPath.circle((_svg_number(a.get('cx')), _svg_number(a.get('cy'))), r)] if r > 0 else []
+    if tag == 'ellipse':
+        rx, ry = _svg_number(a.get('rx')), _svg_number(a.get('ry'))
+        if rx <= 0 or ry <= 0:
+            return []
+        t = Affine2D().scale(rx, ry).translate(_svg_number(a.get('cx')), _svg_number(a.get('cy')))
+        return [t.transform_path(MplPath.unit_circle())]
+    if tag == 'rect':
+        x, y, w, h = (_svg_number(a.get(k)) for k in ('x', 'y', 'width', 'height'))
+        if w <= 0 or h <= 0:
+            return []
+        rx, ry = a.get('rx'), a.get('ry')
+        rx = _svg_number(rx, _svg_number(ry)) if rx is not None or ry is not None else 0.0
+        ry = _svg_number(ry, rx) if a.get('ry') is not None else rx
+        rx, ry = min(rx, w / 2), min(ry, h / 2)
+        if rx <= 0 or ry <= 0:
+            return [MplPath([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)], closed=True)]
+        d = (f"M{x + rx} {y} H{x + w - rx} A{rx} {ry} 0 0 1 {x + w} {y + ry} V{y + h - ry} "
+             f"A{rx} {ry} 0 0 1 {x + w - rx} {y + h} H{x + rx} A{rx} {ry} 0 0 1 {x} {y + h - ry} "
+             f"V{y + ry} A{rx} {ry} 0 0 1 {x + rx} {y} Z")
+        return [parse_path(d)]
+    if tag in ('polygon', 'polyline'):       # a filled polyline closes itself, like a polygon
+        nums = [float(n) for n in _NUMBER.findall(a.get('points', ''))]
+        pts = list(zip(nums[0::2], nums[1::2]))
+        return [MplPath(pts + [pts[0]], closed=True)] if len(pts) >= 3 else []   # closed=True ignores the last vertex
+    return []
+
+
+def _signed_area(xy: np.ndarray) -> float:
+    x, y = xy[:, 0], xy[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def _fill_geometry(paths: list, evenodd: bool, k: float):
+    """What one SVG element fills, as a shapely geometry, following its fill rule.
+    Curves are flattened at scale ``k`` so the outline stays smooth."""
+    polys = []
+    for path in paths:
+        for xy in path.to_polygons(Affine2D().scale(k), closed_only=True):
+            if len(xy) >= 3:
+                polys.append(xy)
+    if not polys:
+        return None
+    if evenodd:                       # every overlap toggles: nested shapes become holes
+        geom = None
+        for xy in polys:
+            shape = Polygon(xy).buffer(0)
+            geom = shape if geom is None else geom.symmetric_difference(shape)
+        return geom
+    # non-zero: shapes wound the same way as the biggest one add, opposite ones cut holes
+    polys.sort(key=lambda xy: -abs(_signed_area(xy)))
+    reference = np.sign(_signed_area(polys[0])) or 1.0
+    geom = None
+    for xy in polys:
+        shape = Polygon(xy).buffer(0)
+        if np.sign(_signed_area(xy)) == reference or geom is None:
+            geom = shape if geom is None else geom.union(shape)
+        else:
+            geom = geom.difference(shape)
+    return geom
+
+
+def _geometry_to_path(geom, k: float) -> MplPath:
+    polygons = [g for g in getattr(geom, 'geoms', [geom]) if isinstance(g, Polygon) and not g.is_empty]
+    verts, codes = [], []
+    for polygon in polygons:
+        polygon = orient(polygon, 1.0)        # outer ring counter-clockwise, holes clockwise: holes stay holes
+        for ring in (polygon.exterior, *polygon.interiors):
+            xy = np.asarray(ring.coords) / k
+            verts.extend(xy)
+            codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * (len(xy) - 2) + [MplPath.CLOSEPOLY])
+    if not verts:
+        raise ValueError("nothing is left to draw once the white parts are cut out")
+    return MplPath(np.array(verts), codes)
+
+
+def _svg_features(root) -> list:
+    """Things in an SVG that EDMT cannot draw, in plain words (the shapes still are drawn)."""
+    rules = _svg_css_rules(root)
+    notes = set()
+    for el in root.iter():
+        tag = el.tag.split('}')[-1]
+        a = _svg_style(el, rules)
+        if tag in ('use', 'text', 'image'):
+            notes.add(f"<{tag}> is not drawn")
+        if tag in ('linearGradient', 'radialGradient') or 'url(' in a.get('fill', ''):
+            notes.add("gradients are drawn as a solid colour")
+        if a.get('stroke', 'none') not in ('none', '') and tag in ('path', 'circle', 'ellipse', 'rect', 'polygon', 'polyline', 'line'):
+            notes.add("strokes (outlines) are not drawn, only fills")
+        if 'clip-path' in a or 'mask' in a or tag in ('clipPath', 'mask'):
+            notes.add("clipping and masks are ignored")
+        if tag == 'filter' or 'filter' in a:
+            notes.add("filters (shadows, blurs) are ignored")
+        if tag == 'line':
+            notes.add("<line> has no area, so it is not drawn")
+    return sorted(notes)
+
+
+def _svg_marker(svg: str) -> MplPath:
+    """Turn the filled shapes of an SVG into one matplotlib marker path.
+
+    Understands path, circle, ellipse, rect, polygon and polyline, nested groups and their transforms,
+    CSS classes from <style>, fill-rule (evenodd holes), fill="none" / display:none, and white shapes
+    drawn on top of other shapes (treated as cut-outs). Other colours are not used: the map colours the
+    marker. Outline-only icons (shapes with a stroke and no fill) are not supported.
+    """
+    try:
+        root = fromstring(_read_svg(svg))
+    except ParseError as e:
+        raise ValueError(f"this is not valid SVG markup ({e})") from e
+    rules = _svg_css_rules(root)
+    ops = []      # in drawing order: (is_cut_out, paths in marker coordinates, evenodd)
+
+    def walk(el, parent_t: Affine2D, inherited: dict) -> None:
+        tag = el.tag.split('}')[-1]
+        if tag in _SVG_NOT_DRAWN:
+            return
+        a = _svg_style(el, rules)
+        if a.get('display') == 'none' or a.get('visibility') == 'hidden':
+            return
+        t = _svg_transform(a.get('transform')) + parent_t       # this element's matrix, then its parents'
+        state = {'fill': a.get('fill', inherited['fill']).strip().lower(),
+                 'rule': a.get('fill-rule', inherited['rule']).strip().lower()}
+        for child in el:
+            walk(child, t, state)
+        if state['fill'] in ('none', 'transparent'):
+            return
+        paths = [t.transform_path(p) for p in _svg_shape_paths(tag, a)]
+        if paths:
+            ops.append((_is_white(state['fill']), paths, state['rule'] == 'evenodd'))
+
+    walk(root, Affine2D(), {'fill': 'black', 'rule': 'nonzero'})
+    if not any(not cut for cut, _, _ in ops):
+        raise ValueError("the SVG has no filled shapes (path, circle, ellipse, rect, polygon, polyline). "
+                         "Outline icons drawn only with strokes are not supported: use a filled version")
+
+    if not any(cut or evenodd for cut, _, evenodd in ops):
+        path = MplPath.make_compound_path(*[p for _, paths, _ in ops for p in paths])    # exact curves
+    else:
+        everything = MplPath.make_compound_path(*[p for _, paths, _ in ops for p in paths]).get_extents()
+        k = 400.0 / max(everything.width, everything.height, 1e-9)
+        geom = None
+        for cut, paths, evenodd in ops:
+            shape = _fill_geometry(paths, evenodd, k)
+            if shape is None:
+                continue
+            if cut:
+                geom = geom.difference(shape) if geom is not None else None   # nothing underneath: nothing to cut
+            else:
+                geom = shape if geom is None else geom.union(shape)
+        path = _geometry_to_path(geom, k)
+
     # SVG's y axis points down and its origin is the top-left corner: flip it
     # upright and centre it, so the marker sits on the point it marks.
     verts = path.vertices.copy()
     verts[:, 1] *= -1
     verts -= (verts.min(axis=0) + verts.max(axis=0)) / 2
     return MplPath(verts, path.codes)
+
+
+def check_svg(source) -> dict:
+    """Test one SVG (markup or file path): ``{'ok': bool, 'message': str, 'notes': [what is not drawn]}``."""
+    try:
+        root = fromstring(_read_svg(source))
+        _svg_marker(source)
+    except (ValueError, OSError) as e:
+        return {'ok': False, 'message': str(e), 'notes': []}
+    return {'ok': True, 'message': 'ok', 'notes': _svg_features(root)}
+
+
+def _coloured_svg(markup: str, colour: str) -> str:
+    """The SVG with ``colour`` as its default fill (shapes that set their own fill keep it).
+    Adds the SVG namespace when missing, which browsers need to show it as an image."""
+    match = re.search(r'<svg\b[^>]*>', markup)
+    if not match:
+        return markup
+    tag = match.group()
+    new = re.sub(r'\sfill\s*=\s*("[^"]*"|\'[^\']*\')', '', tag, count=1) if re.search(r'\sfill\s*=', tag) else tag
+    if re.search(r'\sfill\s*=\s*["\']none["\']', tag):
+        new = tag                              # an outline-only root: leave it alone
+    else:
+        new = new.replace('<svg', f'<svg fill="{colour}"', 1)
+    if 'xmlns=' not in new:
+        new = new.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"', 1)
+    return markup.replace(tag, new, 1)
 
 
 def _require_widgets():
@@ -378,33 +632,132 @@ class Map:
             raise ValueError(f"Column '{column}' not found in data")
         if not 0 <= alpha <= 1:
             raise ValueError("alpha must be between 0 and 1")
+        if isinstance(popup, (list, tuple)):
+            unknown = [c for c in popup if c not in self.data.columns or c == self.data.geometry.name]
+            if unknown or not popup:
+                raise ValueError(f"popup columns not found in data: {unknown or popup}. "
+                                 f"Columns: {[c for c in self.data.columns if c != self.data.geometry.name]}")
+            popup = list(popup)
+        elif not isinstance(popup, bool):
+            raise ValueError("popup must be True, False, or a list of column names")
         for key in ('fill_color', 'line_color'):
             if style.get(key) is not None:
                 self._check_color(style[key], key, column, len(self.data))
+        if column is not None:
+            present = set(self.data[column].dropna().unique())
+            for key in ('fill_color', 'line_color', 'marker_svg', 'size'):
+                spec = style.get(key)
+                if isinstance(spec, dict):
+                    missing = [k for k in spec if k not in present]
+                    if missing:
+                        logger.warning("%s: %s not found in column '%s' (they match nothing). The column holds: %s",
+                                       key, ', '.join(repr(k) for k in missing), column,
+                                       ', '.join(repr(v) for v in sorted(present, key=str)[:30]))
         self.layers.append({'type': kind, 'column': column, 'geom_types': geom_types,
                             'style': {'alpha': alpha, **style}, 'popup': popup})
         return self
 
+    @staticmethod
+    def _prepare_markers(marker_svg, column):
+        """Check the SVG(s) now, so a bad icon fails here with a clear message, not at drawing time."""
+        if marker_svg is None:
+            return None, None
+
+        def parse(svg, label):
+            try:
+                return _svg_marker(svg)
+            except Exception as e:
+                raise ValueError(f"marker_svg{label} cannot be used: {e}") from e
+
+        if isinstance(marker_svg, dict):
+            if column is None:
+                raise ValueError("marker_svg as a {value: svg} dict needs `column` to say which values to match")
+            if not marker_svg:
+                raise ValueError("marker_svg is an empty dict")
+            return dict(marker_svg), {k: parse(v, f"[{k!r}]") for k, v in marker_svg.items()}
+        return marker_svg, parse(marker_svg, "")
+
+    @staticmethod
+    def _check_sizes(size, column) -> None:
+        def positive(v) -> bool:
+            return isinstance(v, numbers.Real) and not isinstance(v, bool) and v > 0
+        if isinstance(size, dict):
+            if column is None:
+                raise ValueError("size as a {value: size} dict needs `column` to say which values to match")
+            if not size:
+                raise ValueError("size is an empty dict")
+            bad = {k: v for k, v in size.items() if not positive(v)}
+            if bad:
+                raise ValueError(f"sizes must be positive numbers, got {bad}")
+        elif not positive(size):
+            raise ValueError(f"size must be a positive number, got {size!r}")
+
     def add_points(self, column: Optional[str] = None, color: Union[str, list, dict] = 'red',
-                   alpha: float = 0.7, size: int = 10, marker_svg: Optional[str] = None,
-                   popup: bool = False) -> 'Map':
+                   alpha: float = 0.7, size: Union[float, dict] = DEFAULT_POINT_SIZE,
+                   marker_svg: Union[str, Path, dict, None] = None, popup: bool = False) -> 'Map':
         """Add point geometries.
 
         Args:
             column: Column to colour by (numeric -> colormap, otherwise categories).
             color: A colour, a colormap name (with ``column``), or a ``{value: colour}`` dict.
             alpha: Transparency, 0 to 1.
-            size: Marker size in points.
-            marker_svg: SVG markup or path to an .svg file used as the marker.
-            popup: Show the ``column`` value in a popup (interactive mode).
+            size: Marker size in points, or a ``{value: size}`` dict to size each value of ``column``
+                differently (values missing from the dict get 10).
+            marker_svg: An icon instead of circles: SVG markup, the path to an .svg file, or a
+                ``{value: svg}`` dict giving each value of ``column`` its own icon (values missing
+                from the dict are drawn as circles). On static maps, dict entries are drawn in the order
+                given, so later ones sit on top. See ``Map.check_svgs`` for testing your icons.
+            popup: Interactive maps: True shows the ``column`` value when a point is clicked, or give a list of
+                column names to show, e.g. ``['TOWN_NAME', 'TOWN_TYPE']``.
         """
+        column = column or None
+        self._check_sizes(size, column)
+        raw, parsed = self._prepare_markers(marker_svg, column)
         return self._add_vector_layer('point', 'points', POINT_TYPES, column, popup, alpha,
-                                      fill_color=color, line_color=color, size=size, marker_svg=marker_svg,
-                                      line_width=1.0)
+                                      fill_color=color, line_color=color, size=size, marker_svg=raw,
+                                      marker_paths=parsed, line_width=1.0)
+
+    @staticmethod
+    def check_svgs(source, show: bool = True) -> dict:
+        """Test SVG icons before using them. ``source`` is a folder of .svg files, one file, a list of
+        files, a ``{name: svg}`` dict, or SVG markup. Returns ``{name: {'ok', 'message', 'notes'}}`` and,
+        with ``show=True``, prints a table and draws what EDMT makes of each icon."""
+        if isinstance(source, (str, Path)) and os.path.isdir(source):
+            items = {f.name: f for f in sorted(Path(source).glob('*.svg'))}
+        elif isinstance(source, dict):
+            items = dict(source)
+        elif isinstance(source, (list, tuple)):
+            items = {Path(x).name if os.path.isfile(str(x)) else f"icon {i + 1}": x for i, x in enumerate(source)}
+        else:
+            items = {Path(source).name if os.path.isfile(str(source)) else 'icon': source}
+        if not items:
+            raise ValueError(f"No .svg files found in {source}")
+        results = {name: check_svg(src) for name, src in items.items()}
+        if show:
+            width = max(len(str(n)) for n in results)
+            for name, r in results.items():
+                print(f"{str(name):<{width}}  {'ok  ' if r['ok'] else 'FAIL'}  {r['message'] if not r['ok'] else ''}"
+                      f"{'; '.join(r['notes'])}")
+            usable = [(n, items[n]) for n, r in results.items() if r['ok']]
+            cols = min(6, len(items))
+            rows = -(-len(items) // cols)
+            fig, axes = plt.subplots(rows, cols, figsize=(cols * 1.9, rows * 2.1), squeeze=False)
+            for ax in axes.flat:
+                ax.axis('off')
+            for ax, (name, r) in zip(axes.flat, results.items()):
+                if r['ok']:
+                    ax.scatter([0], [0], marker=_svg_marker(items[name]), s=2200, c='crimson', linewidths=0)
+                else:
+                    ax.text(0, 0, 'refused', ha='center', color='gray')
+                ax.set_xlim(-1, 1)
+                ax.set_ylim(-1, 1)
+                ax.set_title(str(name), fontsize=7)
+            plt.show()
+        return results
 
     def add_polylines(self, column: Optional[str] = None, color: Union[str, list, dict] = 'blue',
                       alpha: float = 0.7, linewidth: float = 2, popup: bool = False) -> 'Map':
-        """Add line geometries. Arguments as in :meth:`add_points`, plus ``linewidth``."""
+        """Add line geometries. Arguments as in :meth:`add_points` (``popup`` too), plus ``linewidth``."""
         return self._add_vector_layer('line', 'polylines', LINE_TYPES, column, popup, alpha,
                                       fill_color=color, line_color=color, line_width=linewidth)
 
@@ -419,7 +772,7 @@ class Map:
             line_color: Edge colour (or a ``{value: colour}`` dict with ``column``).
             alpha: Transparency, 0 to 1 (fill and edge).
             line_width: Edge width.
-            popup: Show the ``column`` value in a popup (interactive mode).
+            popup: Interactive maps: True shows the ``column`` value when clicked, or give a list of column names.
         """
         return self._add_vector_layer('polygon', 'polygons', POLYGON_TYPES, column, popup, alpha,
                                       fill_color=fill_color, line_color=line_color, line_width=line_width)
@@ -600,6 +953,8 @@ class Map:
             else:
                 cats = list(pd.unique(series))
                 if isinstance(face_spec, dict):
+                    # legend order follows the order of the dict you gave; values it does not mention come last
+                    cats = [k for k in face_spec if k in set(cats)] + [c for c in cats if c not in face_spec]
                     mapping = {c: to_hex(face_spec.get(c, '#999999')) for c in cats}
                 else:
                     cmap = colormaps[face_spec] if _is_cmap_name(face_spec) else colormaps['tab20']
@@ -716,25 +1071,22 @@ class Map:
                 logger.warning("A %s layer has no features to draw.", layer['type'])
                 continue
             colors = self._resolve_colors(layer, data)
+            colors['layer_type'] = layer['type']
             resolved.append(colors)
 
             if layer['type'] == 'point':
-                marker = None
-                if style['marker_svg']:
-                    try:
-                        marker = _svg_marker(style['marker_svg'])
-                    except Exception as e:
-                        logger.error("Could not use marker_svg (%s); drawing circles.", e)
-                if marker is not None:
-                    ax.scatter(data.geometry.x, data.geometry.y, marker=marker, s=style['size'] ** 2,
-                               c=colors['face'], alpha=style['alpha'], linewidths=0)
-                else:
-                    data.plot(ax=ax, color=colors['face'], alpha=style['alpha'], markersize=style['size'] ** 2)
+                self._draw_points(ax, layer, data, colors)
+                colors['markers'] = style['marker_paths']
+                colors['point_size'] = style['size']
             elif layer['type'] == 'line':
                 data.plot(ax=ax, color=colors['face'], alpha=style['alpha'], linewidth=style['line_width'])
             else:
                 data.plot(ax=ax, facecolor=colors['face'], edgecolor=colors['edge'],
                           alpha=style['alpha'], linewidth=style['line_width'])
+
+        self._set_aspect(ax)
+        if any(layer['type'] == 'point' for layer in self.layers):
+            ax.margins(0.08)      # keep big markers away from the frame
 
         if self.basemap:
             self._add_static_basemap(ax)
@@ -754,6 +1106,44 @@ class Map:
         if self.components['grid_guide']:
             self._draw_grid_guide(ax, self.components['grid_guide']['step'])
         return fig, ax
+
+    def _set_aspect(self, ax) -> None:
+        """Draw lat/lon data at 1/cos(latitude) so shapes are not stretched (as geopandas does)."""
+        if self.raster_path is not None:
+            return
+        if pyproj.CRS.from_user_input(self.crs).is_geographic:
+            _, miny, _, maxy = self.data.total_bounds
+            ax.set_aspect(1 / np.cos(np.radians((miny + maxy) / 2)))
+        else:
+            ax.set_aspect('equal')
+
+    @staticmethod
+    def _row_sizes(layer: dict, data: gpd.GeoDataFrame) -> np.ndarray:
+        size = layer['style']['size']
+        if isinstance(size, dict):
+            return np.array([float(size.get(v, DEFAULT_POINT_SIZE)) for v in data[layer['column']]])
+        return np.full(len(data), float(size))
+
+    def _draw_points(self, ax, layer: dict, data: gpd.GeoDataFrame, colors: dict) -> None:
+        style, markers = layer['style'], layer['style']['marker_paths']
+        x, y = data.geometry.x.to_numpy(), data.geometry.y.to_numpy()
+        face, sizes = np.array(colors['face']), self._row_sizes(layer, data)
+        common = dict(alpha=style['alpha'], linewidths=0)
+
+        # (rows, marker) groups in drawing order; later groups sit on top
+        everything = np.ones(len(data), dtype=bool)
+        if isinstance(markers, dict):
+            values = data[layer['column']].to_numpy()
+            covered = np.isin(values, list(markers))
+            groups = [(~covered, None)] + [(values == value, path) for value, path in markers.items()]
+        else:
+            groups = [(everything, markers)]
+        for mask, marker in groups:
+            if not mask.any():
+                continue
+            order = np.argsort(sizes[mask], kind='stable')      # small points are never hidden under big ones
+            kw = {'marker': marker} if marker is not None else {}
+            ax.scatter(x[mask][order], y[mask][order], c=face[mask][order], s=sizes[mask][order] ** 2, **kw, **common)
 
     def _add_static_basemap(self, ax) -> None:
         spec = self.basemap
@@ -836,7 +1226,19 @@ class Map:
             return
         for item in resolved:
             if item.get('categories'):
-                handles = [Patch(facecolor=c, edgecolor='black', label=str(v)) for v, c in item['categories'].items()]
+                if item.get('layer_type') == 'point':     # show each category with its own symbol
+                    markers = item.get('markers')
+                    sizes = item.get('point_size')
+                    handles = [Line2D([], [], linestyle='', markerfacecolor=c, markeredgecolor=c, label=str(v),
+                                      markersize=float(np.clip(
+                                          sizes.get(v, DEFAULT_POINT_SIZE) if isinstance(sizes, dict) else (sizes or 10),
+                                          6, 20)),
+                                      marker=markers.get(v, 'o') if isinstance(markers, dict)
+                                      else ('o' if markers is None else markers))
+                               for v, c in item['categories'].items()]
+                else:
+                    handles = [Patch(facecolor=c, edgecolor='black', label=str(v))
+                               for v, c in item['categories'].items()]
                 if len(handles) > MANY_CATEGORIES:
                     ax.legend(handles=handles, title=title, ncol=math.ceil(len(handles) / 22), fontsize=7,
                               title_fontsize=9, frameon=False, **box_kwargs(many=True))
@@ -932,24 +1334,24 @@ class Map:
             self._add_interactive_legend(m, resolved)
         return m
 
+    @staticmethod
+    def _popup_fields(layer: dict) -> list:
+        """The columns a layer's popup shows: the colour column for popup=True, or the ones listed."""
+        popup = layer['popup']
+        if isinstance(popup, list):
+            return popup
+        return [layer['column']] if popup and layer['column'] else []
+
     def _add_vector_to_folium(self, group, layer: dict, data: gpd.GeoDataFrame, colors: dict) -> None:
         style, column = layer['style'], layer['column']
         alpha, weight = style['alpha'], style['line_width']
         gdf = data.to_crs('EPSG:4326')
 
-        if layer['type'] == 'point' and style['marker_svg']:
-            svg64 = b64encode(_read_svg(style['marker_svg']).encode()).decode()
-            for (_, row) in gdf.iterrows():
-                icon = folium.features.CustomIcon(icon_image=f"data:image/svg+xml;base64,{svg64}",
-                                                  icon_size=(style['size'], style['size']))
-                text = str(row[column]) if column and layer['popup'] else None
-                folium.Marker(location=[row.geometry.y, row.geometry.x], icon=icon,
-                              popup=folium.Popup(text) if text else None).add_to(group)
-            return
-
+        fields = self._popup_fields(layer)
         payload = {'_face': colors['face'], '_edge': colors['edge']}
-        if column:
-            payload[column] = gdf[column].to_numpy()
+        for name in fields:
+            col = gdf[name]
+            payload[name] = col.astype(str).to_numpy() if pd.api.types.is_datetime64_any_dtype(col) else col.to_numpy()
         out = gpd.GeoDataFrame(payload, geometry=gdf.geometry.to_numpy(), crs='EPSG:4326')
 
         def style_function(feature):
@@ -957,12 +1359,31 @@ class Map:
             return {'color': p['_edge'], 'weight': weight, 'opacity': alpha,
                     'fillColor': p['_face'], 'fillOpacity': alpha}
 
-        kwargs = {}
+        popup = folium.GeoJsonPopup(fields=fields) if fields else None
+
         if layer['type'] == 'point':
-            kwargs['marker'] = folium.CircleMarker(radius=style['size'] / 2, fill=True)
-        if column and layer['popup']:
-            kwargs['popup'] = folium.GeoJsonPopup(fields=[column])
-        folium.GeoJson(out, style_function=style_function, **kwargs).add_to(group)
+            # Points sharing an icon, colour and size share one layer, so each icon is written into the
+            # page once, not once per point (a map of thousands of towns stays small).
+            sources, sizes = style['marker_svg'], self._row_sizes(layer, data)
+            values = data[column].to_numpy() if column else None
+            groups: dict = {}
+            for pos in range(len(data)):
+                svg = (sources.get(values[pos]) if isinstance(sources, dict) else sources) \
+                    if sources is not None else None
+                key = (None if svg is None else str(svg), colors['face'][pos], float(sizes[pos]))
+                groups.setdefault(key, [svg, []])[1].append(pos)
+            for (_, face, px), (svg, positions) in groups.items():
+                if svg is None:
+                    marker = folium.CircleMarker(location=[0, 0], radius=px / 2, fill=True)
+                else:
+                    uri = "data:image/svg+xml;base64," + b64encode(_coloured_svg(_read_svg(svg), face).encode()).decode()
+                    marker = folium.Marker(location=[0, 0], icon=folium.features.CustomIcon(
+                        icon_image=uri, icon_size=(px, px)))
+                folium.GeoJson(out.iloc[positions], style_function=style_function, marker=marker,
+                               **({'popup': popup} if popup else {})).add_to(group)
+            return
+
+        folium.GeoJson(out, style_function=style_function, **({'popup': popup} if popup else {})).add_to(group)
 
     def _add_interactive_legend(self, m, resolved: list) -> None:
         cfg = self.components['legend']
